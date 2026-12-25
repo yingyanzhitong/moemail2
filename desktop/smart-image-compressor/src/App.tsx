@@ -94,7 +94,7 @@ export function App() {
     setDeletingPackageId(packageId)
     try {
       setLicense(await deleteLicensePackage(packageId))
-      setNotice('已删除失效套餐的本地记录。')
+      setNotice('已从本机删除套餐。')
     } catch (error) {
       setNotice(messageFromError(error))
     } finally {
@@ -116,7 +116,7 @@ export function App() {
       setLicense(next)
       setActivationCode('')
       setActivationOpen(false)
-      const pendingPackage = next.packages.some((item) => item.status === 'pending' && item.startsAt === null)
+      const pendingPackage = next.packages.some((item) => item.status === 'pending' && item.startsAt === null && item.scheduledPeriods.length === 0)
       setNotice(pendingPackage ? '新套餐已保存为待激活状态，请在套餐面板中手动激活。' : next.packages.length > 1 ? '新套餐已添加，将按旧套餐优先顺序使用。' : '当前套餐续费已更新，可以开始新的压缩批次。')
     } catch (error) {
       throw new Error(messageFromError(error))
@@ -126,8 +126,10 @@ export function App() {
   const activatePackage = useCallback(async (packageId: string) => {
     setActivatingPackageId(packageId)
     try {
-      setLicense(await activatePendingPackage(packageId))
-      setNotice('套餐已激活，有效期已开始计算。')
+      const next = await activatePendingPackage(packageId)
+      setLicense(next)
+      const item = next.packages.find(item => item.id === packageId)
+      setNotice(item?.status === 'active' ? '套餐已激活，有效期已开始计算。' : item?.message ?? '套餐未激活，请重新校验授权。')
     } catch (error) {
       setNotice(messageFromError(error))
     } finally {

@@ -108,11 +108,12 @@ fn package_indexes(packages: &[StoredLicense]) -> Vec<usize> {
 }
 
 fn normalize_license(license: &mut LicenseView, now: DateTime<Utc>) -> Result<()> {
-    if license.status == "revoked" {
+    if matches!(license.status.as_str(), "revoked" | "activation_failed") {
         return Ok(());
     }
     let Some(starts_at) = license.starts_at.as_deref() else {
-        if license.status != "pending" {
+        // 远端仅为当前有效期返回开始时间，已过期套餐仍需保留到期状态。
+        if !matches!(license.status.as_str(), "pending" | "expired") {
             license.status = "unlicensed".into();
         }
         return Ok(());
@@ -285,6 +286,20 @@ fn apply_observed_time(
             reconciled += reconcile_package(package);
         }
         normalize_license(&mut package.license, effective_now)?;
+        let license = &mut package.license;
+        if license.status == "pending"
+            && license.starts_at.is_none()
+            && license.scheduled_periods.is_empty()
+            && (package
+                .access_token
+                .as_deref()
+                .unwrap_or_default()
+                .is_empty()
+                || license.limit == 0)
+        {
+            license.status = "activation_failed".into();
+            license.message = Some("待激活套餐凭证或额度信息缺失".into());
+        }
     }
     if !rollback {
         bundle.last_seen_at = Some(effective_now.to_rfc3339());
@@ -316,6 +331,21 @@ fn merge_remote_license(existing: &LicenseView, mut remote: LicenseView) -> Lice
         remote.used = remote.used.max(existing.used);
     }
     remote
+}
+
+fn remove_local_package(bundle: &mut CredentialBundle, license_id: &str) -> Result<()> {
+    ensure_packages(bundle);
+    let index = bundle
+        .packages
+        .iter()
+        .position(|package| package.license.id.as_deref() == Some(license_id))
+        .context("套餐记录不存在")?;
+    let package = &bundle.packages[index];
+    if !package.pending_reservations.is_empty() || !package.pending_usage_reports.is_empty() {
+        return Err(anyhow!("套餐用量尚未结算，请稍后重试"));
+    }
+    bundle.packages.remove(index);
+    Ok(())
 }
 
 fn revoke_local_package(bundle: &mut CredentialBundle, license_id: &str) {
@@ -503,6 +533,40 @@ impl LicenseApi {
             .send()
             .await
             .context("无法连接授权服务")?;
+        if response.status().is_client_error() {
+            let status = response.status();
+            let body = response
+                .json::<ApiErrorBody>()
+                .await
+                .context("授权服务响应格式无效")?;
+            let message = body
+                .error
+                .unwrap_or_else(|| format!("授权服务返回 {}", status.as_u16()));
+            // 只折叠服务端明确拒绝的套餐。临时失败仍保留重试入口，重新校验可恢复状态。
+            if !matches!(
+                body.code.as_deref(),
+                Some(
+                    "PENDING_GRANT_MISSING"
+                        | "LICENSE_REVOKED"
+                        | "LICENSE_NOT_FOUND"
+                        | "LICENSE_NOT_ACTIVE"
+                        | "UNAUTHORIZED"
+                )
+            ) {
+                return Err(anyhow!(message));
+            }
+            return self.vault.update(|bundle| {
+                if let Some(package) = bundle.packages.iter_mut().find(|package| {
+                    package.license.id.as_deref() == Some(license_id)
+                        && package.license.status == "pending"
+                        && package.license.starts_at.is_none()
+                }) {
+                    package.license.status = "activation_failed".into();
+                    package.license.message = Some(message);
+                }
+                Ok(apply_observed_time(bundle, self.now(), false)?.0)
+            });
+        }
         let activated: PendingLicenseActivationResponse = Self::parse(response).await?;
         let month = Utc::now().format("%Y-%m").to_string();
         let now = self.now();
@@ -558,20 +622,21 @@ impl LicenseApi {
             .update(|bundle| Ok(apply_observed_time(bundle, now, false)?.0))
     }
 
-    pub fn delete_revoked_package(&self, license_id: &str) -> Result<LicenseView> {
-        let now = self.now();
+    pub async fn delete_local_package(&self, license_id: &str) -> Result<LicenseView> {
+        let mut bundle = self.vault.read()?;
+        ensure_packages(&mut bundle);
+        if bundle.packages.iter().any(|package| {
+            package.license.id.as_deref() == Some(license_id)
+                && !package.pending_usage_reports.is_empty()
+        }) {
+            self.sync_pending_usage_reports()
+                .await
+                .context("套餐用量尚未同步，请检查网络后重试")?;
+        }
+        let _guard = self.report_lock.lock().await;
         self.vault.update(|bundle| {
-            ensure_packages(bundle);
-            let index = bundle
-                .packages
-                .iter()
-                .position(|package| package.license.id.as_deref() == Some(license_id))
-                .context("套餐记录不存在")?;
-            if bundle.packages[index].license.status != "revoked" {
-                return Err(anyhow!("仅可删除已失效套餐"));
-            }
-            bundle.packages.remove(index);
-            Ok(apply_observed_time(bundle, now, false)?.0)
+            remove_local_package(bundle, license_id)?;
+            Ok(apply_observed_time(bundle, self.now(), false)?.0)
         })
     }
 
@@ -983,8 +1048,8 @@ mod tests {
     use chrono::{Duration, Utc};
 
     use super::{
-        append_usage_report, apply_observed_time, ensure_packages, revoke_local_package,
-        DEFAULT_AUTH_API_URL,
+        append_usage_report, apply_observed_time, ensure_packages, remove_local_package,
+        revoke_local_package, DEFAULT_AUTH_API_URL,
     };
     use crate::models::{CredentialBundle, KeyState, LicenseView, StoredLicense};
 
@@ -1136,7 +1201,7 @@ mod tests {
             packages: vec![
                 StoredLicense {
                     license: pending,
-                    access_token: None,
+                    access_token: Some("test".into()),
                     keys: Vec::new(),
                     pending_reservations: Vec::new(),
                     pending_usage_reports: Vec::new(),
@@ -1156,6 +1221,64 @@ mod tests {
         assert_eq!(view.id.as_deref(), Some("active"));
         assert_eq!(view.packages[0].id, "active");
         assert_eq!(view.packages[1].status, "pending");
+    }
+
+    #[test]
+    fn unavailable_packages_are_not_offered_for_activation() {
+        let now = Utc::now();
+        for (status, expected) in [("expired", "expired"), ("pending", "activation_failed")] {
+            let mut license = active_license("old", now, 0, 10);
+            license.status = status.into();
+            license.starts_at = None;
+            let mut bundle = CredentialBundle {
+                license: Some(license),
+                ..CredentialBundle::default()
+            };
+            let (view, _) = apply_observed_time(&mut bundle, now, false).unwrap();
+            assert_eq!(view.status, expected);
+            assert_eq!(view.packages[0].status, expected);
+        }
+    }
+
+    #[test]
+    fn deletes_only_the_selected_local_package_and_resets_the_last_license() {
+        let now = Utc::now();
+        let mut bundle = CredentialBundle {
+            license: Some(active_license("active", now, 3, 10)),
+            ..CredentialBundle::default()
+        };
+        ensure_packages(&mut bundle);
+        let mut pending = bundle.packages[0].clone();
+        pending.license.id = Some("pending".into());
+        pending.license.status = "pending".into();
+        pending.license.starts_at = None;
+        pending.license.expires_at = None;
+        pending.access_token = Some("test".into());
+        bundle.packages.push(pending);
+
+        assert!(remove_local_package(&mut bundle, "unknown").is_err());
+        assert_eq!(bundle.packages.len(), 2);
+        remove_local_package(&mut bundle, "pending").unwrap();
+        let (view, _) = apply_observed_time(&mut bundle, now, false).unwrap();
+        assert_eq!(view.id.as_deref(), Some("active"));
+        assert_eq!(view.packages.len(), 1);
+        assert_eq!(view.used, 3);
+
+        append_usage_report(
+            &mut bundle.packages[0].pending_usage_reports,
+            "report".into(),
+            1,
+            1,
+            now.to_rfc3339(),
+            100,
+            50,
+        );
+        assert!(remove_local_package(&mut bundle, "active").is_err());
+        bundle.packages[0].pending_usage_reports.clear();
+        remove_local_package(&mut bundle, "active").unwrap();
+        let (view, _) = apply_observed_time(&mut bundle, now, false).unwrap();
+        assert!(view.id.is_none());
+        assert_eq!(view.status, "unlicensed");
     }
 
     #[test]

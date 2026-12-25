@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { AlertCircle, Check, FileImage, FolderOutput, Loader2, MinusCircle, Trash2, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import type { QueueSnapshot } from '@/lib/queue-store'
-import type { CompressionStage, OutputMode, QueueItem } from '@/types'
+import type { CompressionStage, OutputMode, QueueItem, UploadProgress } from '@/types'
 
 const ROW_HEIGHT = 92
 const OVERSCAN = 5
@@ -21,12 +21,17 @@ function formatBytes(bytes: number) {
   return `${(bytes / 1024 / 1024).toFixed(2)} MB`
 }
 
+function uploadPercent({ sent, total }: UploadProgress) {
+  return total > 0 ? Math.min(100, Math.floor(sent / total * 100)) : 0
+}
+
 function queueMetrics(snapshot: QueueSnapshot) {
   let completed = 0
   let failed = 0
   let skipped = 0
   let cancelled = 0
   let compressing = 0
+  const uploading = { sent: 0, total: 0 }
   let completedOriginalSize = 0
   let completedCompressedSize = 0
 
@@ -43,7 +48,13 @@ function queueMetrics(snapshot: QueueSnapshot) {
     if (item.status === 'failed') failed += 1
     if (item.status === 'skipped') skipped += 1
     if (item.status === 'cancelled') cancelled += 1
-    if (item.status === 'compressing') compressing += 1
+    if (item.status === 'compressing') {
+      compressing += 1
+      if (item.stage === 'uploading' && item.upload) {
+        uploading.sent += item.upload.sent
+        uploading.total += item.upload.total
+      }
+    }
   }
 
   const processed = completed + failed + skipped + cancelled
@@ -51,7 +62,7 @@ function queueMetrics(snapshot: QueueSnapshot) {
   const progressPercent = total === 0 ? 0 : processed / total * 100
   const savedBytes = Math.max(0, completedOriginalSize - completedCompressedSize)
   const savingsPercent = completedOriginalSize === 0 ? null : Math.max(0, savedBytes / completedOriginalSize * 100)
-  return { total, completed, failed, skipped, cancelled, compressing, processed, progressPercent, savedBytes, savingsPercent }
+  return { total, completed, failed, skipped, cancelled, compressing, uploading, processed, progressPercent, savedBytes, savingsPercent }
 }
 
 function StatusIcon({ item }: { item: QueueItem }) {
@@ -62,7 +73,8 @@ function StatusIcon({ item }: { item: QueueItem }) {
   return <span className="h-2 w-2 rounded-full bg-[#B4B4BA]" />
 }
 
-function ResultValue({ item }: { item: QueueItem }) {
+function ResultValue({ item, upload }: { item: QueueItem; upload?: UploadProgress | null }) {
+  if (upload) return <span className="text-[#0A63C9]">{upload.sent === upload.total ? '等待压缩结果' : `上传 ${uploadPercent(upload)}%`}</span>
   if (item.status === 'compressing') return <span className="text-[#0A63C9]">{item.stage ? stageLabels[item.stage] : '处理中'}</span>
   if (item.compressedSize) return <span className="font-mono text-[#343438]">{formatBytes(item.compressedSize)}</span>
   if (item.status === 'failed') return <span className="text-[#C13C45]">失败</span>
@@ -78,7 +90,10 @@ interface QueueRowProps {
 }
 
 const QueueRow = memo(function QueueRow({ item, index, running, onRemove }: QueueRowProps) {
+  const upload = item.status === 'compressing' && item.stage === 'uploading' ? item.upload : null
   const ratio = item.compressedSize ? Math.max(5, Math.min(100, item.compressedSize / item.originalSize * 100)) : 100
+  const barWidth = item.status === 'completed' ? ratio : upload ? uploadPercent(upload) : 0
+  const detail = upload ? `${formatBytes(upload.sent)} / ${formatBytes(upload.total)}` : item.error ?? item.parentLabel
   return (
     <article className="queue-row grid h-[92px] grid-cols-[38px_minmax(0,1fr)_112px_96px_34px] items-center gap-3 border-b border-[#E5E5EA] px-4" role="listitem">
       <div className="relative flex h-9 w-9 items-center justify-center overflow-hidden rounded-[7px] bg-[#ECECF0] text-[#6E6E73]">
@@ -90,15 +105,17 @@ const QueueRow = memo(function QueueRow({ item, index, running, onRemove }: Queu
           <p className="truncate text-[13px] font-medium text-[#1D1D1F]" title={item.sourcePath}>{item.name}</p>
           {item.savingsPercent !== undefined ? <span className="rounded-full bg-[#E9F5EE] px-1.5 py-0.5 font-mono text-[10px] text-[#26845B]">−{item.savingsPercent.toFixed(1)}%</span> : null}
         </div>
-        <p className={`mt-1 truncate text-[11px] ${item.error ? 'text-[#C13C45]' : 'text-[#86868B]'}`} title={item.error ?? item.parentLabel}>{item.error ?? item.parentLabel}</p>
+        <p className={`mt-1 truncate text-[11px] ${item.error ? 'text-[#C13C45]' : 'text-[#86868B]'}`} title={detail}>{detail}</p>
       </div>
       <div className="min-w-0 text-right text-[11px] text-[#6E6E73]">
         <p className="font-mono text-[#343438]">{formatBytes(item.originalSize)}</p>
         <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-[#E5E5EA]"><span className="block h-full rounded-full bg-[#A1A1A6]" style={{ width: '100%' }} /></div>
       </div>
       <div className="min-w-0 text-right text-[11px] text-[#6E6E73]">
-        <p className="truncate"><ResultValue item={item} /></p>
-        <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-[#E5E5EA]"><span className={`block h-full rounded-full bg-[#0A63C9] ${item.status === 'completed' ? 'transition-[width] duration-200 motion-reduce:transition-none' : ''}`} style={{ width: `${item.status === 'completed' ? ratio : item.status === 'compressing' ? 42 : 0}%` }} /></div>
+        <p className="truncate"><ResultValue item={item} upload={upload} /></p>
+        <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-[#E5E5EA]" role={upload ? 'progressbar' : undefined} aria-label={upload ? `${item.name} 上传进度` : undefined} aria-valuemin={upload ? 0 : undefined} aria-valuemax={upload?.total} aria-valuenow={upload?.sent}>
+          <span className={`block h-full rounded-full bg-[#0A63C9] ${item.status === 'completed' ? 'transition-[width] duration-200 motion-reduce:transition-none' : ''}`} style={{ width: `${barWidth}%` }} />
+        </div>
       </div>
       <div className="flex items-center justify-end gap-1">
         <span className="flex h-7 w-7 items-center justify-center" aria-label={item.status}><StatusIcon item={item} /></span>
@@ -192,12 +209,27 @@ export function FileQueue({ snapshot, running, scanning, outputMode, onRemove, o
         <>
           <div className="queue-overview" aria-label="全局压缩进度">
             <div className="min-w-0">
-              <div className="flex items-baseline justify-between gap-3 text-[11px] text-[#6E6E73]">
-                <p><span className="font-medium text-[#343438]">总进度</span><span className="ml-2 font-mono">{metrics.processed.toLocaleString()} / {metrics.total.toLocaleString()} 张</span></p>
-                <span className="font-mono text-[#343438]">{metrics.progressPercent.toFixed(0)}%</span>
-              </div>
-              <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-[#E5E5EA]" role="progressbar" aria-label="压缩总进度" aria-valuemin={0} aria-valuemax={metrics.total} aria-valuenow={metrics.processed}>
-                <span className="block h-full rounded-full bg-[#0A63C9] transition-[width] duration-200 motion-reduce:transition-none" style={{ width: `${metrics.progressPercent}%` }} />
+              <div className="flex gap-5">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-baseline justify-between gap-3 text-[11px] text-[#6E6E73]">
+                    <p><span className="font-medium text-[#343438]">处理进度</span><span className="ml-2 font-mono">{metrics.processed.toLocaleString()} / {metrics.total.toLocaleString()} 张</span></p>
+                    <span className="font-mono text-[#343438]">{metrics.progressPercent.toFixed(0)}%</span>
+                  </div>
+                  <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-[#E5E5EA]" role="progressbar" aria-label="压缩总进度" aria-valuemin={0} aria-valuemax={metrics.total} aria-valuenow={metrics.processed}>
+                    <span className="block h-full rounded-full bg-[#0A63C9] transition-[width] duration-200 motion-reduce:transition-none" style={{ width: `${metrics.progressPercent}%` }} />
+                  </div>
+                </div>
+                {metrics.uploading.total > 0 && (
+                  <div className="min-w-0 flex-1">
+                    <div className="flex justify-between text-[11px] text-[#343438]">
+                      <span className="font-medium">当前上传</span>
+                      <span className="font-mono">{uploadPercent(metrics.uploading)}%</span>
+                    </div>
+                    <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-[#E5E5EA]" role="progressbar" aria-label="当前上传进度" aria-valuemin={0} aria-valuemax={metrics.uploading.total} aria-valuenow={metrics.uploading.sent}>
+                      <span className="block h-full rounded-full bg-[#0A63C9]" style={{ width: `${uploadPercent(metrics.uploading)}%` }} />
+                    </div>
+                  </div>
+                )}
               </div>
               <p className="mt-2 text-[10px] text-[#86868B]">已完成 {metrics.completed.toLocaleString()} 张{metrics.compressing > 0 ? `，正在处理 ${metrics.compressing} 张` : ''}{metrics.failed > 0 ? `，失败 ${metrics.failed} 张` : ''}{metrics.skipped > 0 ? `，跳过 ${metrics.skipped} 张` : ''}{metrics.cancelled > 0 ? `，已取消 ${metrics.cancelled} 张` : ''}</p>
             </div>

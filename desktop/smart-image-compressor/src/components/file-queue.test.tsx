@@ -37,6 +37,21 @@ describe('压缩队列阶段状态', () => {
     expect(screen.getByLabelText('compressing')).toBeInTheDocument()
   })
 
+  it('按请求体字节展示上传进度，不提前计入完成张数', () => {
+    renderQueue({ id: 'image-1', status: 'compressing', stage: 'uploading', upload: { sent: 512, total: 2048 } })
+    expect(screen.getByText('上传 25%')).toBeInTheDocument()
+    expect(screen.getByRole('progressbar', { name: '当前上传进度' })).toHaveAttribute('aria-valuenow', '512')
+    expect(screen.getByText('512 B / 2.0 KB')).toBeInTheDocument()
+    expect(screen.getByRole('progressbar', { name: '照片.png 上传进度' })).toHaveAttribute('aria-valuenow', '512')
+    expect(screen.getByText('0 / 1 张')).toBeInTheDocument()
+  })
+
+  it('上传结束后明确提示等待响应', () => {
+    renderQueue({ id: 'image-1', status: 'compressing', stage: 'uploading', upload: { sent: 2048, total: 2048 } })
+    expect(screen.getByText('等待压缩结果')).toBeInTheDocument()
+    expect(screen.getByText('0 / 1 张')).toBeInTheDocument()
+  })
+
   it('展示全部任务的总进度和已完成文件的总压缩率', () => {
     const onOpenResults = vi.fn()
     renderQueue({ id: 'image-1', status: 'completed', stage: null, compressedSize: 1024, savingsPercent: 50 }, 'new_folder', onOpenResults)

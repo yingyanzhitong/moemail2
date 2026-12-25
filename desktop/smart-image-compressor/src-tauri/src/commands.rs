@@ -203,14 +203,22 @@ pub async fn refresh_license(
 }
 
 #[tauri::command]
-pub fn delete_license_package(
+pub async fn delete_license_package(
     license_id: String,
     state: State<'_, AppState>,
 ) -> std::result::Result<LicenseView, String> {
+    if state
+        .runtime
+        .running
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err(command_error("压缩期间无法删除套餐"));
+    }
     state
         .runtime
         .license_api
-        .delete_revoked_package(&license_id)
+        .delete_local_package(&license_id)
+        .await
         .map_err(command_error)
 }
 

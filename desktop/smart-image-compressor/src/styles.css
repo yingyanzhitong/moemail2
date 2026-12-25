@@ -63,13 +63,16 @@ button { -webkit-tap-highlight-color: transparent; }
 .package-card { padding: 12px; }
 .package-card-pending { background: #fafafa; }
 .package-card-static { cursor: default; }
+.package-menu { position: fixed; z-index: 30; width: 144px; padding: 4px; border: 1px solid #c8d1df; border-radius: 9px; background: #fff; box-shadow: 0 8px 20px rgba(23, 32, 51, .14); }
+.package-menu button { display: flex; align-items: center; gap: 7px; width: 100%; height: 32px; padding: 0 10px; border-radius: 5px; font-size: 12px; color: #b4232b; cursor: pointer; }
+.package-menu button:hover, .package-menu button:focus-visible { background: #fff1f1; outline: none; }
 .package-delete { display: inline-flex; align-items: center; justify-content: center; gap: 5px; width: 100%; margin-top: 10px; border: 0; border-top: 1px solid #e5e5ea; background: transparent; padding-top: 9px; color: #c13c45; cursor: pointer; font-size: 11px; font-weight: 600; }
 .package-delete:hover:not(:disabled) { color: #a82f38; }
 .package-delete:focus-visible { outline: 2px solid #0a63c9; outline-offset: 2px; border-radius: 5px; }
 .package-delete:disabled { cursor: wait; opacity: .55; }
 .package-status { border-radius: 999px; background: #ececf0; padding: 2px 6px; color: #6e6e73; font-size: 9px; font-weight: 600; }
 .package-status-active { background: #e9f5ee; color: #26845b; }
-.package-status-exhausted, .package-status-expired, .package-status-revoked { background: #fff1f1; color: #b4232b; }
+.package-status-activation_failed, .package-status-exhausted, .package-status-expired, .package-status-revoked { background: #fff1f1; color: #b4232b; }
 .package-period { display: flex; justify-content: space-between; gap: 8px; color: #6e6e73; font-size: 9px; line-height: 14px; }
 .package-period > span:last-child { font-family: "SF Mono", "JetBrains Mono", SFMono-Regular, Menlo, Consolas, monospace; text-align: right; }
 .output-choice { display: block; width: 100%; border: 1px solid #d2d2d7; border-radius: 9px; background: #fff; padding: 10px; color: #1d1d1f; cursor: pointer; text-align: left; transition: border-color 120ms ease, background-color 120ms ease; }

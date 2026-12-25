@@ -40,7 +40,7 @@ export class QueueStore {
   applyProgress(progress: CompressionProgress) {
     const current = this.items.get(progress.id)
     if (!current) return
-    this.items.set(progress.id, { ...current, ...progress })
+    this.items.set(progress.id, { ...current, ...progress, upload: progress.upload })
     this.publish()
   }
 
@@ -56,7 +56,7 @@ export class QueueStore {
     for (const id of ids) {
       const current = this.items.get(id)
       if (!current) continue
-      this.items.set(id, { ...current, status: 'queued', stage: null, error: undefined })
+      this.items.set(id, { ...current, status: 'queued', stage: null, upload: null, error: undefined })
       changed = true
     }
     if (changed) this.publish()

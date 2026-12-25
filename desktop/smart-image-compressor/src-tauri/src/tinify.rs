@@ -1,11 +1,20 @@
-use std::{path::Path, time::Duration};
+use std::{
+    error::Error,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use crate::models::UploadProgress;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::{DateTime, Utc};
 #[cfg(any(debug_assertions, test))]
 use chrono::{Datelike, TimeZone};
-use futures::StreamExt;
-use reqwest::{header::DATE, Body, Client, Response, StatusCode};
+use futures::{StreamExt, TryStreamExt};
+use reqwest::{
+    header::{CONTENT_LENGTH, DATE},
+    Body, Client, Response, StatusCode,
+};
 use tempfile::{NamedTempFile, TempPath};
 use tokio::io::AsyncWriteExt;
 use tokio::time::sleep;
@@ -198,11 +207,41 @@ fn response_error(
     }
 }
 
+// 按 128 KiB/s 估算单次上传请求的总时限，最低 90 秒，最高 15 分钟。
+fn upload_timeout(size: u64) -> Duration {
+    Duration::from_secs(size.div_ceil(128 * 1024).clamp(90, 15 * 60))
+}
+
+fn transport_error(action: &str, error: reqwest::Error) -> TinifyError {
+    let reason = if error.is_timeout() {
+        if error.is_connect() {
+            "连接超时"
+        } else {
+            "请求超时"
+        }
+        .to_owned()
+    } else {
+        let error = error.without_url();
+        let mut cause: &dyn Error = &error;
+        while let Some(source) = cause.source() {
+            cause = source;
+        }
+        let kind = if error.is_connect() {
+            "连接失败"
+        } else {
+            "传输失败"
+        };
+        format!("{kind}（{cause}）")
+    };
+    TinifyError::Request(format!("{action}{reason}，请检查网络或代理后重试"))
+}
+
 async fn upload(
     client: &Client,
     api_key: &str,
     source: &Path,
     shrink_url: &str,
+    on_upload: impl Fn(UploadProgress) + Clone + Send + 'static,
 ) -> std::result::Result<(String, Option<u32>, Option<DateTime<Utc>>), TinifyError> {
     let authorization = authorization(api_key);
     for attempt in 0..=MAX_RETRIES {
@@ -210,14 +249,33 @@ async fn upload(
         let file = tokio::fs::File::open(source)
             .await
             .map_err(|error| TinifyError::Request(format!("读取原图失败：{error}")))?;
-        let body = Body::wrap_stream(ReaderStream::new(file));
+        let total = file
+            .metadata()
+            .await
+            .map_err(|error| TinifyError::Request(format!("读取原图大小失败：{error}")))?
+            .len();
+        let report = on_upload.clone();
+        report(UploadProgress { sent: 0, total });
+        let mut sent = 0;
+        let mut last_report = Instant::now();
+        // 只统计 HTTP 客户端实际消费的请求体字节，每次重新发起请求都从零开始。
+        let stream = ReaderStream::with_capacity(file, 64 * 1024).inspect_ok(move |chunk| {
+            let first = sent == 0;
+            sent += chunk.len() as u64;
+            if first || sent >= total || last_report.elapsed() >= Duration::from_millis(100) {
+                report(UploadProgress { sent, total });
+                last_report = Instant::now();
+            }
+        });
         let response = client
             .post(shrink_url)
             .header("Authorization", &authorization)
-            .body(body)
+            .header(CONTENT_LENGTH, total)
+            .timeout(upload_timeout(total))
+            .body(Body::wrap_stream(stream))
             .send()
             .await
-            .map_err(|error| TinifyError::Request(error.to_string()))?;
+            .map_err(|error| transport_error("上传或等待压缩结果时", error))?;
         let count = compression_count(&response);
         let observed_at = server_time(&response);
         if response.status() == StatusCode::UNAUTHORIZED {
@@ -285,7 +343,7 @@ async fn download_to_file(
             .header("Authorization", &authorization)
             .send()
             .await
-            .map_err(|error| TinifyError::Request(error.to_string()))?;
+            .map_err(|error| transport_error("下载时", error))?;
         let count = compression_count(&response);
         let observed_at = server_time(&response);
         if response.status() == StatusCode::UNAUTHORIZED {
@@ -317,8 +375,7 @@ async fn download_to_file(
         let mut stream = response.bytes_stream();
         let mut compressed_size = 0_u64;
         while let Some(chunk) = stream.next().await {
-            let chunk =
-                chunk.map_err(|error| TinifyError::Request(format!("下载结果失败：{error}")))?;
+            let chunk = chunk.map_err(|error| transport_error("下载时", error))?;
             file.write_all(&chunk)
                 .await
                 .map_err(|error| TinifyError::Request(format!("写入临时文件失败：{error}")))?;
@@ -354,15 +411,19 @@ pub async fn compress_to_file<F>(
     destination: &Path,
     overwrite: bool,
     expires_at: DateTime<Utc>,
-    mut on_stage: F,
+    on_stage: F,
 ) -> std::result::Result<TinifyOutput, TinifyError>
 where
-    F: FnMut(&'static str),
+    F: Fn(&'static str, Option<UploadProgress>) + Clone + Send + 'static,
 {
-    on_stage("reading");
-    on_stage("uploading");
-    let (location, upload_count, upload_time) = upload(client, api_key, source, SHRINK_URL).await?;
-    on_stage("downloading");
+    on_stage("reading", None);
+    let report = on_stage.clone();
+    let (location, upload_count, upload_time) =
+        upload(client, api_key, source, SHRINK_URL, move |progress| {
+            report("uploading", Some(progress));
+        })
+        .await?;
+    on_stage("downloading", None);
     let mut output = download_to_file(
         client,
         api_key,
@@ -373,7 +434,7 @@ where
         upload_time,
     )
     .await?;
-    on_stage("writing");
+    on_stage("writing", None);
     if output.compression_count.is_none() {
         output.compression_count = upload_count;
     }
@@ -391,7 +452,8 @@ async fn compress_to_file_with_endpoint(
     destination: &Path,
     shrink_url: &str,
 ) -> std::result::Result<TinifyOutput, TinifyError> {
-    let (location, upload_count, upload_time) = upload(client, api_key, source, shrink_url).await?;
+    let (location, upload_count, upload_time) =
+        upload(client, api_key, source, shrink_url, |_| {}).await?;
     let mut output = download_to_file(
         client,
         api_key,
@@ -623,6 +685,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reports_streamed_bytes_and_extends_the_client_deadline() {
+        let server = MockServer::start();
+        let request = server.mock(|when, then| {
+            when.method(POST)
+                .path("/shrink")
+                .header("content-length", "131073");
+            then.status(201)
+                .header("Location", "/result")
+                .delay(Duration::from_millis(100));
+        });
+        let temp = tempdir().unwrap();
+        let source = temp.path().join("image.png");
+        fs::write(&source, vec![0; 131073]).unwrap();
+        let client = Client::builder()
+            .timeout(Duration::from_millis(30))
+            .build()
+            .unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = events.clone();
+        upload(
+            &client,
+            "secret",
+            &source,
+            &server.url("/shrink"),
+            move |progress| {
+                assert_eq!(progress.total, 131073);
+                captured.lock().unwrap().push(progress.sent);
+            },
+        )
+        .await
+        .unwrap();
+        request.assert();
+        let sent = events.lock().unwrap();
+        assert_eq!(sent.first(), Some(&0));
+        assert!(sent.iter().any(|n| *n > 0 && *n < 131073));
+        assert_eq!(sent.last(), Some(&131073));
+        assert!(sent.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn upload_timeout_scales_with_size_between_90_seconds_and_15_minutes() {
+        let threshold = 90 * 128 * 1024;
+        assert_eq!(upload_timeout(1).as_secs(), 90);
+        assert_eq!(upload_timeout(threshold).as_secs(), 90);
+        assert_eq!(upload_timeout(threshold + 1).as_secs(), 91);
+        assert_eq!(upload_timeout(46_103_550).as_secs(), 352);
+        assert_eq!(upload_timeout(u64::MAX).as_secs(), 900);
+    }
+
+    #[tokio::test]
+    async fn identifies_timeouts_without_exposing_the_request_url() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/secret");
+            then.status(200).delay(Duration::from_millis(100));
+        });
+        let error = Client::new()
+            .get(server.url("/secret"))
+            .timeout(Duration::from_millis(20))
+            .send()
+            .await
+            .unwrap_err();
+        let message = transport_error("下载时", error).to_string();
+        assert!(message.contains("超时"));
+        assert!(!message.contains("secret"));
+    }
+
+    #[tokio::test]
     async fn rejects_missing_location_header() {
         let server = MockServer::start();
         server.mock(|when, then| {
@@ -632,9 +762,15 @@ mod tests {
         let temp = tempdir().unwrap();
         let source = temp.path().join("image.png");
         fs::write(&source, b"source").unwrap();
-        let error = upload(&Client::new(), "secret", &source, &server.url("/shrink"))
-            .await
-            .unwrap_err();
+        let error = upload(
+            &Client::new(),
+            "secret",
+            &source,
+            &server.url("/shrink"),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
         assert!(error.to_string().contains("Location"));
     }
 
@@ -648,9 +784,15 @@ mod tests {
         let temp = tempdir().unwrap();
         let source = temp.path().join("image.png");
         fs::write(&source, b"source").unwrap();
-        let error = upload(&Client::new(), "secret", &source, &server.url("/shrink"))
-            .await
-            .unwrap_err();
+        let error = upload(
+            &Client::new(),
+            "secret",
+            &source,
+            &server.url("/shrink"),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(error, TinifyError::InvalidKey));
     }
 
@@ -664,8 +806,20 @@ mod tests {
         let temp = tempdir().unwrap();
         let source = temp.path().join("image.png");
         fs::write(&source, b"source").unwrap();
-        let _ = upload(&Client::new(), "secret", &source, &server.url("/shrink")).await;
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let _ = upload(
+            &Client::new(),
+            "secret",
+            &source,
+            &server.url("/shrink"),
+            move |progress| {
+                captured.lock().unwrap().push(progress.sent);
+            },
+        )
+        .await;
         assert_eq!(request.calls(), 3);
+        assert_eq!(*events.lock().unwrap(), [0, 6, 0, 6, 0, 6]);
     }
 
     #[tokio::test]
@@ -678,9 +832,15 @@ mod tests {
         let temp = tempdir().unwrap();
         let source = temp.path().join("image.png");
         fs::write(&source, b"source").unwrap();
-        let error = upload(&Client::new(), "secret", &source, &server.url("/shrink"))
-            .await
-            .unwrap_err();
+        let error = upload(
+            &Client::new(),
+            "secret",
+            &source,
+            &server.url("/shrink"),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(error, TinifyError::CapacityExhausted(500)));
     }
 }

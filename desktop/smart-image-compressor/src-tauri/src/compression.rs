@@ -233,6 +233,7 @@ impl FileOutcome {
             id: self.id.clone(),
             status: self.status.into(),
             stage: None,
+            upload: None,
             compressed_size: self.compressed_size,
             savings_percent: self.savings_percent,
             error: self.error.clone(),
@@ -374,6 +375,7 @@ async fn process_job(
             id: job.id.clone(),
             status: "compressing".into(),
             stage: Some("preparing".into()),
+            upload: None,
             compressed_size: None,
             savings_percent: None,
             error: None,
@@ -392,6 +394,7 @@ async fn process_job(
             };
         };
         let progress_id = job.id.clone();
+        let progress_app = app.clone();
         match tinify::compress_to_file(
             &runtime.http,
             &api_key,
@@ -399,13 +402,14 @@ async fn process_job(
             output_path,
             output_mode == OutputMode::Overwrite,
             expires_at,
-            |stage| {
+            move |stage, upload| {
                 emit_progress(
-                    app,
+                    &progress_app,
                     CompressionProgress {
                         id: progress_id.clone(),
                         status: "compressing".into(),
                         stage: Some(stage.into()),
+                        upload,
                         compressed_size: None,
                         savings_percent: None,
                         error: None,
@@ -495,6 +499,7 @@ fn mark_unprocessed(
                     id: job.id.clone(),
                     status: status.into(),
                     stage: None,
+                    upload: None,
                     compressed_size: None,
                     savings_percent: None,
                     error: Some(error.into()),

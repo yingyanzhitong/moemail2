@@ -108,10 +108,18 @@ pub struct ThumbnailReady {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct UploadProgress {
+    pub sent: u64,
+    pub total: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CompressionProgress {
     pub id: String,
     pub status: String,
     pub stage: Option<String>,
+    pub upload: Option<UploadProgress>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compressed_size: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
