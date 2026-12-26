@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.14.58] - 2026-12-26
+
+### TinyPNG 压缩助手 0.2.18
+
+- Windows 构建固定使用 Rust 1.96.0，串行运行全部 Rust 测试并输出单项日志，便于定位测试进程异常退出问题。
+- 本版包含上传字节进度、最低 90 秒的动态超时、失效套餐折叠及右键删除二次确认。0.2.17 未完成三平台发布。
+
 ## [1.14.57] - 2026-12-26
 
 ### TinyPNG 压缩助手 0.2.17

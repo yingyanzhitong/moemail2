@@ -35,6 +35,8 @@ jobs:
               desktop/smart-image-compressor/src-tauri/target/x86_64-apple-darwin/release/bundle/macos/*.app.tar.gz.sig
           - name: Windows x64
             runner: windows-2025
+            rust: "1.96.0"
+            test_args: "-- --test-threads=1 --nocapture"
             target: x86_64-pc-windows-msvc
             bundles: nsis
             artifact: desktop-x86_64-pc-windows-msvc
@@ -61,8 +63,9 @@ jobs:
           cache: pnpm
           cache-dependency-path: desktop/smart-image-compressor/pnpm-lock.yaml
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ matrix.rust || 'stable' }}
           targets: ${{ matrix.target }}
 
       - name: 安装前端依赖
@@ -76,7 +79,7 @@ jobs:
           pnpm build
 
       - name: 运行 Rust 测试
-        run: cargo test --locked --release --target ${{ matrix.target }} --manifest-path src-tauri/Cargo.toml
+        run: cargo test --locked --release --target ${{ matrix.target }} --manifest-path src-tauri/Cargo.toml ${{ matrix.test_args }}
 
       - name: 构建带签名更新包
         env:
