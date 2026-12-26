@@ -42,6 +42,9 @@ jobs:
               desktop/smart-image-compressor/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
               desktop/smart-image-compressor/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe.sig
     runs-on: ${{ matrix.runner }}
+    env:
+      # Windows 版与预编译的 libsodium 使用相同的静态运行库。
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
     defaults:
       run:
         working-directory: desktop/smart-image-compressor
@@ -66,18 +69,36 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: 校验设计系统与前端状态
+        shell: bash
         run: |
           pnpm design:lint
           pnpm test
+          pnpm build
 
       - name: 运行 Rust 测试
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        run: cargo test --locked --release --target ${{ matrix.target }} --manifest-path src-tauri/Cargo.toml
 
       - name: 构建带签名更新包
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: pnpm tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+        shell: bash
+        run: |
+          target="${{ matrix.target }}"
+          if pnpm tauri build --target "$target" --bundles "${{ matrix.bundles }}"; then
+            exit 0
+          fi
+          # 无界面环境中 bundle_dmg.sh 可能失败。重新生成带签名更新包的 app，再用系统工具创建 DMG。
+          [[ "$RUNNER_OS" == macOS ]] || exit 1
+          pnpm tauri build --target "$target" --bundles app
+          bundle="src-tauri/target/$target/release/bundle"
+          stage="$(mktemp -d)"
+          ditto "$bundle/macos/TinyPNG 压缩助手.app" "$stage/TinyPNG 压缩助手.app"
+          ln -s /Applications "$stage/Applications"
+          mkdir -p "$bundle/dmg"
+          rm -f "$bundle/dmg/"*.dmg
+          hdiutil create -volname "TinyPNG 压缩助手" -srcfolder "$stage" -format UDZO "$bundle/dmg/TinyPNG-$target.dmg"
+          hdiutil verify "$bundle/dmg/TinyPNG-$target.dmg"
 
       - name: 保留安装包用于 Gitee 镜像
         uses: actions/upload-artifact@v4

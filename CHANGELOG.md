@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.14.57] - 2026-12-26
+
+### TinyPNG 压缩助手 0.2.17
+
+- 延续 0.2.16 的上传进度、动态超时和套餐管理改动。0.2.16 未完成三平台发布。
+- 发布流程使用目标平台的发布配置运行 Rust 测试，统一 Windows 静态运行库，并兼容 Windows 文档换行符。
+- macOS 打包失败时重新构建应用及签名更新包，再用系统工具生成并校验 DMG。
+
 ## [1.14.56] - 2026-12-25
 
 ### TinyPNG 压缩助手 0.2.16

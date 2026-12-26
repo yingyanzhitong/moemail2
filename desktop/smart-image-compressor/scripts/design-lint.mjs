@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { parse } from 'yaml'
 
 const source = await readFile(new URL('../DESIGN.md', import.meta.url), 'utf8')
-const match = source.match(/^---\n([\s\S]*?)\n---\n/)
+const match = source.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n/)
 if (!match) throw new Error('DESIGN.md 缺少 YAML front matter')
 
 const document = parse(match[1])
